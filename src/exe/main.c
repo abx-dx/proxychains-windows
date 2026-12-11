@@ -1,6 +1,7 @@
 ﻿// SPDX-License-Identifier: GPL-2.0-or-later
 /* main.c
  * Copyright (C) 2020 Feng Shun.
+ * Modified in 2026 by abx-dx: added native executable picker support.
  *
  *   This program is free software: you can redistribute it and/or modify
  *   it under the terms of the GNU General Public License version 2 as 
@@ -20,6 +21,10 @@
 #include "version.h"
 #include "includes_win32.h"
 #include <ShellAPI.h>
+#ifndef __CYGWIN__
+#include <commdlg.h>
+#pragma comment(lib, "Comdlg32.lib")
+#endif
 #include <Sddl.h>
 
 #include <strsafe.h>
@@ -484,6 +489,8 @@ int wmain(int argc, WCHAR* wargv[])
 	PROXYCHAINS_CONFIG TempProxychainsConfig;
 	int iCommandStart;
 	const char* szLocale;
+	LPWSTR lpChildCurrentDirectory = NULL;
+	WCHAR szChildDirectory[32768] = { 0 };
 #if defined(PXCH_MSYS_USE_WIN32_STYLE)
 	WCHAR** wargv;
 #endif
@@ -506,6 +513,85 @@ int wmain(int argc, WCHAR* wargv[])
 
 	if ((dwError = Init()) != NOERROR) goto err;
 	if ((dwError = InitProcessBookkeeping()) != NOERROR) goto err;
+#ifndef __CYGWIN__
+	if (argc == 1) {
+                WCHAR szSelectedExe[32768] = { 0 };
+                WCHAR szModulePath[32768] = { 0 };
+                WCHAR szConfigPath[PXCH_MAX_CONFIG_FILE_PATH_BUFSIZE] = { 0 };
+                WCHAR szOptionFile[] = L"-f";
+                WCHAR* pickerArgv[4];
+                WCHAR* pPathSeparator;
+                DWORD dwPathLength;
+                OPENFILENAMEW ofn = { 0 };
+
+                dwPathLength = GetModuleFileNameW(NULL, szModulePath, 32768);
+                if (dwPathLength == 0 || dwPathLength >= 32768) {
+                        dwError = GetLastError();
+                        if (dwError == NOERROR) dwError = ERROR_INSUFFICIENT_BUFFER;
+                        goto err;
+                }
+
+                pPathSeparator = wcsrchr(szModulePath, L'\\');
+                if (pPathSeparator == NULL) {
+                        dwError = ERROR_INVALID_NAME;
+                        goto err;
+                }
+                *pPathSeparator = L'\0';
+
+                if (FAILED(StringCchCopyW(szConfigPath, _countof(szConfigPath), szModulePath)) ||
+                    FAILED(StringCchCatW(szConfigPath, _countof(szConfigPath), L"\\proxychains.conf"))) {
+                        dwError = ERROR_INSUFFICIENT_BUFFER;
+                        goto err;
+                }
+
+                ofn.lStructSize = sizeof(ofn);
+                ofn.lpstrFilter = L"Applications (*.exe)\0*.exe\0\0";
+                ofn.lpstrFile = szSelectedExe;
+                ofn.nMaxFile = 32768;
+                ofn.lpstrTitle = L"Select application to run through Proxychains";
+                ofn.lpstrInitialDir = szModulePath;
+                ofn.lpstrDefExt = L"exe";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
+                    OFN_EXPLORER | OFN_NOCHANGEDIR;
+
+                if (!GetOpenFileNameW(&ofn)) {
+                        dwError = CommDlgExtendedError();
+                        if (dwError == NOERROR) return 0;
+                        goto err;
+                }
+
+                if (FAILED(StringCchCopyW(
+                    szChildDirectory, 32768, szSelectedExe))) {
+                        dwError = ERROR_INSUFFICIENT_BUFFER;
+                        goto err;
+                }
+
+                pPathSeparator = wcsrchr(szChildDirectory, L'\\');
+                if (pPathSeparator == NULL) {
+                        dwError = ERROR_INVALID_NAME;
+                        goto err;
+                }
+
+                if (pPathSeparator == szChildDirectory + 2 &&
+                    szChildDirectory[1] == L':')
+                        pPathSeparator[1] = L'\0';
+                else
+                        *pPathSeparator = L'\0';
+
+                pickerArgv[0] = wargv[0];
+                pickerArgv[1] = szOptionFile;
+                pickerArgv[2] = szConfigPath;
+                pickerArgv[3] = szSelectedExe;
+
+                if ((dwError = ParseArgs(
+                    &TempProxychainsConfig, 4, pickerArgv,
+                    &iCommandStart)) != NOERROR) goto err_args;
+
+                lpChildCurrentDirectory = szChildDirectory;
+	}
+	else
+#endif
+
 	if ((dwError = ParseArgs(&TempProxychainsConfig, argc, wargv, &iCommandStart)) != NOERROR) goto err_args;
 	if ((dwError = LoadConfiguration(&g_pPxchConfig, &TempProxychainsConfig)) != NOERROR) goto err;
 	if (g_pPxchConfig->dwLogLevel >= PXCH_LOG_LEVEL_DEBUG) PrintConfiguration(g_pPxchConfig);
@@ -549,7 +635,7 @@ int wmain(int argc, WCHAR* wargv[])
 	}
 
 	LOGD(L"szCommandLine: %ls", g_pPxchConfig->szCommandLine);
-	if (!ProxyCreateProcessW(NULL, g_pPxchConfig->szCommandLine, 0, 0, 0, 0, 0, 0, &startupInfo, &ProcessInformation)) goto err_get;
+	if (!ProxyCreateProcessW(NULL, g_pPxchConfig->szCommandLine, 0, 0, 0, 0, 0, lpChildCurrentDirectory, &startupInfo, &ProcessInformation)) goto err_get;
 
 	if (g_tabPerProcess == NULL) {
 		LOGI(L"No child process registered. Injection might not have succeeded.");
